@@ -1,0 +1,83 @@
+# Azure DR Site Configuration Example
+# Copy this file to terraform.tfvars and update with your values
+
+# Azure Configuration
+azure_region        = "East US 2"
+resource_group_name = "multi-cloud-dr-rg"
+project_name        = "multi-cloud-dr"
+
+# Network Configuration
+vnet_address_space   = "10.1.0.0/16"
+aks_subnet_cidr      = "10.1.0.0/20"
+database_subnet_cidr = "10.1.16.0/24"
+appgw_subnet_cidr    = "10.1.17.0/24"
+
+# AKS Configuration
+kubernetes_version       = "1.28"
+aks_system_node_size     = "Standard_D4s_v5"
+aks_user_node_size       = "Standard_D8s_v5"
+aks_standby_mode         = true  # Start in standby mode with minimal resources
+aks_system_node_count    = 3
+aks_system_min_count     = 3
+aks_system_max_count     = 6
+aks_user_node_count      = 6
+aks_user_min_count       = 3
+aks_user_max_count       = 12
+aks_dns_service_ip       = "10.2.0.10"
+aks_service_cidr         = "10.2.0.0/16"
+aks_admin_username       = "azureuser"
+
+# SSH Public Key - Generate with: ssh-keygen -t rsa -b 4096
+aks_ssh_public_key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQ... your-ssh-key-here"
+
+# Azure AD Group Object IDs for AKS Admins
+aks_admin_group_object_ids = [
+  # "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+]
+
+# Azure SQL Configuration
+sql_database_name          = "productiondb"
+sql_admin_username         = "sqladmin"
+sql_admin_password         = "CHANGE_ME_STRONG_PASSWORD_HERE"  # Use Azure Key Vault in production
+sql_azuread_admin_login    = "DBA Team"
+sql_azuread_admin_object_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+sql_sku_name               = "GP_Gen5_8"  # General Purpose, 8 vCores
+sql_max_size_gb            = 500
+sql_read_scale_enabled     = true
+
+# Application Gateway Configuration
+app_gateway_capacity     = 2
+app_gateway_min_capacity = 1
+app_gateway_max_capacity = 10
+
+# SSL Certificate (store in Azure Key Vault in production)
+ssl_certificate_path     = "./certs/app-cert.pfx"
+ssl_certificate_password = "CHANGE_ME_CERT_PASSWORD"
+
+# Application Configuration
+application_hostname = "app.example.com"
+
+# Traffic Manager Configuration
+traffic_manager_azure_enabled = false  # Enable during failover
+
+# Container Registry Configuration
+acr_geo_replication_location = "West US 2"
+
+# Monitoring Configuration
+log_retention_days = 30
+
+# Email Configuration
+dr_team_email = "dr-team@example.com"
+
+# AWS Integration Configuration
+aws_primary_region  = "us-east-1"
+aws_s3_bucket_name  = "multi-cloud-dr-primary-data-YOUR_ACCOUNT_ID"
+aws_rds_endpoint    = "multi-cloud-dr-postgres.xxxxxxxxxx.us-east-1.rds.amazonaws.com"
+
+# Tags
+tags = {
+  Organization = "YourCompany"
+  CostCenter   = "Infrastructure"
+  Contact      = "devops-team@example.com"
+  DR           = "true"
+}

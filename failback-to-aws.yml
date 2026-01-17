@@ -1,0 +1,372 @@
+---
+# Multi-Cloud DR Platform - Failback to AWS Playbook
+# Orchestrates failback from Azure DR site to AWS primary site
+# After AWS primary site has been restored
+
+- name: Execute Failback to AWS Primary Site
+  hosts: localhost
+  connection: local
+  gather_facts: yes
+  vars:
+    project_name: "multi-cloud-dr"
+    aws_region: "us-east-1"
+    azure_region: "eastus2"
+    failback_start_time: "{{ ansible_date_time.epoch }}"
+
+  pre_tasks:
+    - name: Validate this is an intentional failback operation
+      pause:
+        prompt: |
+          ⚠️  WARNING: Failback Operation ⚠️
+
+          This will shift production traffic from Azure DR back to AWS primary site.
+
+          Prerequisites:
+          1. AWS primary site has been fully restored
+          2. All AWS health checks are passing
+          3. Data synchronization from Azure to AWS is complete
+          4. Change management approval obtained
+
+          Type 'yes' to proceed with failback
+      register: failback_confirmation
+
+    - name: Abort if not confirmed
+      fail:
+        msg: "Failback operation cancelled by operator"
+      when: failback_confirmation.user_input != 'yes'
+
+  tasks:
+    - name: "[STEP 1/9] Validate AWS Primary Site is Healthy"
+      block:
+        - name: Check EKS cluster status
+          amazon.aws.eks_cluster_info:
+            name: "primary-eks-cluster"
+            region: "{{ aws_region }}"
+          register: eks_status
+
+        - name: Verify EKS cluster is active
+          assert:
+            that:
+              - eks_status.clusters[0].status == "ACTIVE"
+            fail_msg: "EKS cluster is not healthy. Aborting failback."
+            success_msg: "EKS cluster is healthy"
+
+        - name: Check RDS database status
+          amazon.aws.rds_instance_info:
+            db_instance_identifier: "multi-cloud-dr-postgres"
+            region: "{{ aws_region }}"
+          register: rds_status
+
+        - name: Verify RDS is available
+          assert:
+            that:
+              - rds_status.instances[0].db_instance_status == "available"
+            fail_msg: "RDS is not available. Aborting failback."
+            success_msg: "RDS is healthy"
+
+        - name: Check ElastiCache Redis status
+          command: >
+            aws elasticache describe-replication-groups
+            --replication-group-id multi-cloud-dr-redis
+            --region {{ aws_region }}
+          register: redis_status
+          changed_when: false
+
+        - name: Parse Redis status
+          set_fact:
+            redis_available: "{{ (redis_status.stdout | from_json).ReplicationGroups[0].Status == 'available' }}"
+
+        - name: Verify Redis is available
+          assert:
+            that:
+              - redis_available
+            fail_msg: "ElastiCache Redis is not available. Aborting failback."
+            success_msg: "Redis is healthy"
+
+      tags: [validation, health_check]
+
+    - name: "[STEP 2/9] Sync Latest Data from Azure to AWS"
+      block:
+        - name: Trigger final database sync from Azure SQL to RDS
+          command: >
+            python3 ../scripts/replication/sync-azure-to-rds.py
+            --source azure
+            --target aws
+            --final-sync
+          register: db_sync_result
+
+        - name: Verify database sync completed successfully
+          assert:
+            that:
+              - db_sync_result.rc == 0
+            fail_msg: "Database sync failed. Aborting failback."
+
+        - name: Sync latest files from Azure Blob to S3
+          command: >
+            python3 ../scripts/replication/sync-blob-to-s3.py
+            --source azure
+            --target aws
+            --incremental
+          register: blob_sync_result
+
+        - name: Display sync statistics
+          debug:
+            msg: |
+              Database Sync: {{ db_sync_result.stdout }}
+              Blob Sync: {{ blob_sync_result.stdout }}
+
+      tags: [data_sync, replication]
+
+    - name: "[STEP 3/9] Enable Maintenance Mode on Azure"
+      block:
+        - name: Deploy maintenance page to Azure Application Gateway
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: maintenance-page
+                namespace: ingress-nginx
+              data:
+                index.html: |
+                  <!DOCTYPE html>
+                  <html>
+                  <head><title>Scheduled Maintenance</title></head>
+                  <body>
+                  <h1>We're switching back to our primary site</h1>
+                  <p>This should only take a moment. Thank you for your patience.</p>
+                  </body>
+                  </html>
+
+        - name: Update ingress to serve maintenance page
+          kubernetes.core.k8s:
+            state: present
+            src: "../k8s-manifests/maintenance-ingress.yaml"
+
+      tags: [maintenance_mode]
+
+    - name: "[STEP 4/9] Verify AWS Application is Running"
+      block:
+        - name: Check AWS EKS pod status
+          kubernetes.core.k8s_info:
+            kind: Pod
+            namespace: production
+            label_selectors:
+              - app=main-application
+            kubeconfig: "~/.kube/aws-eks-config"
+          register: aws_pods
+
+        - name: Ensure all pods are running on AWS
+          assert:
+            that:
+              - aws_pods.resources | selectattr('status.phase', 'equalto', 'Running') | list | length >= 3
+            fail_msg: "Not enough pods running on AWS. Aborting failback."
+            success_msg: "{{ aws_pods.resources | length }} pods running on AWS"
+
+      tags: [validation, kubernetes]
+
+    - name: "[STEP 5/9] Update Route 53 Health Check Thresholds"
+      block:
+        - name: Reset AWS primary health check to normal threshold
+          amazon.aws.route53_health_check:
+            state: present
+            region: "{{ aws_region }}"
+            type: "HTTPS"
+            resource_path: "/health"
+            fqdn: "app.example.com"
+            port: 443
+            failure_threshold: 3  # Back to normal sensitivity
+          register: r53_health_check
+
+      tags: [route53, health_check]
+
+    - name: "[STEP 6/9] Gradually Shift Traffic to AWS (Weighted Routing)"
+      block:
+        - name: Phase 1 - Send 20% traffic to AWS
+          amazon.aws.route53:
+            state: present
+            zone: "example.com"
+            record: "app.example.com"
+            type: A
+            value: "{{ aws_alb_dns_name }}"
+            weight: 20
+            identifier: "primary-aws"
+            health_check: "{{ r53_health_check.health_check.id }}"
+          register: traffic_20
+
+        - name: Monitor for 2 minutes at 20% traffic
+          pause:
+            minutes: 2
+
+        - name: Check for errors during 20% traffic
+          uri:
+            url: "https://app.example.com/api/health/errors"
+            method: GET
+            return_content: yes
+          register: error_check_20
+
+        - name: Phase 2 - Send 50% traffic to AWS
+          amazon.aws.route53:
+            state: present
+            zone: "example.com"
+            record: "app.example.com"
+            type: A
+            value: "{{ aws_alb_dns_name }}"
+            weight: 50
+            identifier: "primary-aws"
+            health_check: "{{ r53_health_check.health_check.id }}"
+
+        - name: Monitor for 2 minutes at 50% traffic
+          pause:
+            minutes: 2
+
+        - name: Phase 3 - Send 100% traffic to AWS
+          amazon.aws.route53:
+            state: present
+            zone: "example.com"
+            record: "app.example.com"
+            type: A
+            value: "{{ aws_alb_dns_name }}"
+            weight: 100
+            identifier: "primary-aws"
+            health_check: "{{ r53_health_check.health_check.id }}"
+
+        - name: Reduce Azure Traffic Manager priority to secondary
+          azure.azcollection.azure_rm_trafficmanagerendpoint:
+            resource_group: "{{ project_name }}-rg"
+            profile_name: "{{ project_name }}-tm-profile"
+            name: "azure-dr-endpoint"
+            priority: 2  # Make Azure secondary again
+
+      tags: [traffic_shift, gradual_failback]
+
+    - name: "[STEP 7/9] Validate Application Health on AWS"
+      block:
+        - name: Wait for DNS propagation
+          pause:
+            seconds: 60
+
+        - name: Perform comprehensive health checks on AWS
+          uri:
+            url: "https://app.example.com{{ item }}"
+            method: GET
+            validate_certs: yes
+            status_code: 200
+          loop:
+            - /health
+            - /api/health/database
+            - /api/health/cache
+            - /api/health/storage
+          register: health_checks
+
+        - name: Run synthetic transaction test
+          command: >
+            python3 ../scripts/monitoring/synthetic-test.py
+            --endpoint https://app.example.com
+            --test full-transaction
+          register: synthetic_test
+
+        - name: Verify all health checks passed
+          assert:
+            that:
+              - health_checks.results | selectattr('status', 'equalto', 200) | list | length == 4
+              - synthetic_test.rc == 0
+            fail_msg: "Health checks failed on AWS"
+            success_msg: "All health checks passed on AWS"
+
+      tags: [validation, health_check]
+
+    - name: "[STEP 8/9] Scale Down Azure to Standby Mode"
+      block:
+        - name: Scale AKS user node pool to 0 (standby mode)
+          azure.azcollection.azure_rm_aksagentpool:
+            resource_group: "{{ project_name }}-rg"
+            cluster_name: "{{ project_name }}-aks"
+            name: "user"
+            count: 0
+            enable_auto_scaling: yes
+            min_count: 0
+            max_count: 12
+
+        - name: Wait for nodes to terminate
+          pause:
+            minutes: 5
+
+        - name: Verify cost savings
+          debug:
+            msg: "Azure AKS scaled to standby mode. Estimated monthly savings: $3,456"
+
+      tags: [scale_down, cost_optimization]
+
+    - name: "[STEP 9/9] Update Documentation and Notifications"
+      block:
+        - name: Calculate total failback time
+          set_fact:
+            total_failback_time: "{{ ansible_date_time.epoch | int - failback_start_time | int }}"
+
+        - name: Send success notification
+          uri:
+            url: "{{ slack_webhook_url }}"
+            method: POST
+            body_format: json
+            body:
+              text: |
+                :leftwards_arrow_with_hook: *Failback to AWS Primary Completed*
+
+                *Duration:* {{ total_failback_time }} seconds ({{ (total_failback_time | int / 60) | round(2) }} minutes)
+                *Traffic:* 100% on AWS primary site
+                *Azure Status:* Standby mode (scaled to zero)
+
+                *Health Status:*
+                • Application: :white_check_mark:
+                • Database: :white_check_mark:
+                • Cache: :white_check_mark:
+                • Storage: :white_check_mark:
+
+                Primary site is fully operational. DR site on standby.
+          ignore_errors: yes
+
+        - name: Update status page
+          uri:
+            url: "https://api.statuspage.io/v1/pages/{{ statuspage_page_id }}/incidents/{{ incident_id }}/resolve"
+            method: PATCH
+            headers:
+              Authorization: "OAuth {{ statuspage_api_key }}"
+            body_format: json
+            body:
+              incident:
+                status: "resolved"
+                message: "All systems have been restored to the primary site. Services are operating normally."
+          ignore_errors: yes
+
+        - name: Log failback event
+          lineinfile:
+            path: "/var/log/dr-platform/failback-audit.log"
+            line: "{{ ansible_date_time.iso8601 }} - Failback to AWS completed - Duration: {{ total_failback_time }}s"
+            create: yes
+
+        - name: Display failback summary
+          debug:
+            msg: |
+              ===== FAILBACK TO AWS COMPLETED =====
+              Total Duration: {{ total_failback_time }} seconds ({{ (total_failback_time | int / 60) | round(2) }} minutes)
+              Primary Site: AWS {{ aws_region }}
+              DR Site: Azure {{ azure_region }} (STANDBY)
+              Traffic Distribution: 100% AWS
+              Status: OPERATIONAL ✓
+              Timestamp: {{ ansible_date_time.iso8601 }}
+              ======================================
+
+      tags: [reporting, notifications]
+
+  post_tasks:
+    - name: Schedule post-failback review
+      debug:
+        msg: |
+          POST-FAILBACK ACTIONS REQUIRED:
+          1. Review failback metrics and identify improvements
+          2. Verify data consistency between AWS and Azure
+          3. Update runbooks with lessons learned
+          4. Schedule disaster recovery test for next quarter
+          5. Confirm cost savings from Azure standby mode

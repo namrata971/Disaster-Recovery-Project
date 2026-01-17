@@ -1,0 +1,304 @@
+---
+# Multi-Cloud DR Platform - Failover to Azure Playbook
+# Orchestrates complete failover from AWS to Azure DR site
+# RTO Target: < 5 minutes
+
+- name: Execute Failover to Azure DR Site
+  hosts: localhost
+  connection: local
+  gather_facts: yes
+  vars:
+    project_name: "multi-cloud-dr"
+    aws_region: "us-east-1"
+    azure_region: "eastus2"
+    health_check_retries: 3
+    health_check_delay: 10
+    rto_start_time: "{{ ansible_date_time.epoch }}"
+
+  tasks:
+    - name: "[STEP 1/8] Validate Azure DR Site Health"
+      block:
+        - name: Check AKS cluster status
+          azure.azcollection.azure_rm_aks_info:
+            resource_group: "{{ project_name }}-rg"
+            name: "{{ project_name }}-aks"
+          register: aks_status
+
+        - name: Verify AKS cluster is running
+          assert:
+            that:
+              - aks_status.aks[0].power_state.code == "Running" or aks_status.aks[0].provisioning_state == "Succeeded"
+            fail_msg: "AKS cluster is not healthy. Aborting failover."
+            success_msg: "AKS cluster is healthy"
+
+        - name: Check Azure SQL Database status
+          azure.azcollection.azure_rm_sqldatabase_info:
+            resource_group: "{{ project_name }}-rg"
+            server_name: "{{ project_name }}-sqlserver"
+            name: "productiondb"
+          register: sql_status
+
+        - name: Verify SQL database is online
+          assert:
+            that:
+              - sql_status.databases[0].status == "Online"
+            fail_msg: "Azure SQL is not online. Aborting failover."
+            success_msg: "Azure SQL database is healthy"
+
+      tags: [health_check, validation]
+
+    - name: "[STEP 2/8] Scale Up Azure AKS from Standby Mode"
+      block:
+        - name: Scale AKS user node pool from 0 to production capacity
+          azure.azcollection.azure_rm_aksagentpool:
+            resource_group: "{{ project_name }}-rg"
+            cluster_name: "{{ project_name }}-aks"
+            name: "user"
+            count: 6
+            enable_auto_scaling: yes
+            min_count: 3
+            max_count: 12
+          register: aks_scale_result
+
+        - name: Wait for AKS nodes to be ready
+          azure.azcollection.azure_rm_aksagentpool_info:
+            resource_group: "{{ project_name }}-rg"
+            cluster_name: "{{ project_name }}-aks"
+            name: "user"
+          register: node_pool_status
+          until: node_pool_status.agentpools[0].count >= 6
+          retries: 30
+          delay: 10
+
+        - name: Log AKS scaling completion time
+          set_fact:
+            aks_scale_time: "{{ ansible_date_time.epoch | int - rto_start_time | int }}"
+
+        - debug:
+            msg: "AKS scaled up in {{ aks_scale_time }} seconds"
+
+      tags: [scale_up, aks]
+
+    - name: "[STEP 3/8] Deploy Application Workloads to AKS"
+      block:
+        - name: Get AKS credentials
+          command: >
+            az aks get-credentials
+            --resource-group {{ project_name }}-rg
+            --name {{ project_name }}-aks
+            --overwrite-existing
+          changed_when: false
+
+        - name: Apply Kubernetes manifests
+          kubernetes.core.k8s:
+            state: present
+            src: "../k8s-manifests/{{ item }}"
+          loop:
+            - namespace.yaml
+            - configmap.yaml
+            - secrets.yaml
+            - deployment.yaml
+            - service.yaml
+            - ingress.yaml
+
+        - name: Wait for application pods to be ready
+          kubernetes.core.k8s_info:
+            kind: Pod
+            namespace: production
+            label_selectors:
+              - app=main-application
+          register: pod_status
+          until: pod_status.resources | selectattr('status.phase', 'equalto', 'Running') | list | length >= 3
+          retries: 60
+          delay: 5
+
+      tags: [deploy, kubernetes]
+
+    - name: "[STEP 4/8] Update Application Gateway Backend Pool"
+      block:
+        - name: Get AKS ingress controller service IP
+          kubernetes.core.k8s_info:
+            kind: Service
+            name: nginx-ingress-controller
+            namespace: ingress-nginx
+          register: ingress_service
+
+        - name: Update Application Gateway backend pool with AKS ingress IP
+          azure.azcollection.azure_rm_appgateway:
+            resource_group: "{{ project_name }}-rg"
+            name: "{{ project_name }}-appgw"
+            backend_address_pools:
+              - name: aks-backend-pool
+                backend_addresses:
+                  - ip_address: "{{ ingress_service.resources[0].status.loadBalancer.ingress[0].ip }}"
+
+      tags: [app_gateway, networking]
+
+    - name: "[STEP 5/8] Enable Azure Traffic Manager Endpoint"
+      block:
+        - name: Enable Azure endpoint in Traffic Manager
+          azure.azcollection.azure_rm_trafficmanagerendpoint:
+            resource_group: "{{ project_name }}-rg"
+            profile_name: "{{ project_name }}-tm-profile"
+            name: "azure-dr-endpoint"
+            type: "azureEndpoints"
+            enabled: yes
+            priority: 1  # Make Azure primary
+
+        - name: Update AWS endpoint priority to secondary
+          amazon.aws.route53_health_check:
+            state: present
+            region: "{{ aws_region }}"
+            type: "HTTPS"
+            resource_path: "/health"
+            fqdn: "app.example.com"
+            port: 443
+            failure_threshold: 10  # Increase threshold to prevent flapping back
+          delegate_to: localhost
+
+      tags: [traffic_manager, dns]
+
+    - name: "[STEP 6/8] Validate Application Health on Azure"
+      block:
+        - name: Wait for DNS propagation
+          pause:
+            seconds: 30
+
+        - name: Perform health check on Azure endpoint
+          uri:
+            url: "https://{{ project_name }}.trafficmanager.net/health"
+            method: GET
+            validate_certs: yes
+            status_code: 200
+          register: health_check
+          retries: "{{ health_check_retries }}"
+          delay: "{{ health_check_delay }}"
+
+        - name: Validate database connectivity from application
+          uri:
+            url: "https://{{ project_name }}.trafficmanager.net/api/health/database"
+            method: GET
+            validate_certs: yes
+            status_code: 200
+          register: db_health_check
+
+        - name: Validate cache connectivity
+          uri:
+            url: "https://{{ project_name }}.trafficmanager.net/api/health/cache"
+            method: GET
+            validate_certs: yes
+            status_code: 200
+          register: cache_health_check
+
+      tags: [validation, health_check]
+
+    - name: "[STEP 7/8] Update Configuration Management Systems"
+      block:
+        - name: Update PagerDuty incident
+          uri:
+            url: "https://api.pagerduty.com/incidents"
+            method: POST
+            headers:
+              Authorization: "Token token={{ pagerduty_api_key }}"
+              Content-Type: "application/json"
+            body_format: json
+            body:
+              incident:
+                type: "incident"
+                title: "DR Failover to Azure Completed"
+                service:
+                  id: "{{ pagerduty_service_id }}"
+                  type: "service_reference"
+                urgency: "high"
+                body:
+                  type: "incident_body"
+                  details: "Automated failover to Azure DR site completed successfully"
+          ignore_errors: yes
+
+        - name: Update status page
+          uri:
+            url: "https://api.statuspage.io/v1/pages/{{ statuspage_page_id }}/incidents"
+            method: POST
+            headers:
+              Authorization: "OAuth {{ statuspage_api_key }}"
+              Content-Type: "application/json"
+            body_format: json
+            body:
+              incident:
+                name: "Failover to DR Site"
+                status: "investigating"
+                message: "We have activated our disaster recovery site. Services are being restored."
+                impact: "major"
+          ignore_errors: yes
+
+      tags: [notifications, incident_management]
+
+    - name: "[STEP 8/8] Calculate and Report RTO"
+      block:
+        - name: Calculate total failover time
+          set_fact:
+            total_rto: "{{ ansible_date_time.epoch | int - rto_start_time | int }}"
+
+        - name: Display failover summary
+          debug:
+            msg: |
+              ===== FAILOVER TO AZURE COMPLETED =====
+              Total RTO: {{ total_rto }} seconds ({{ (total_rto | int / 60) | round(2) }} minutes)
+              Target RTO: 300 seconds (5 minutes)
+              Status: {{ 'SUCCESS ✓' if total_rto | int < 300 else 'EXCEEDED TARGET ⚠' }}
+
+              Breakdown:
+              - AKS Scale-up: {{ aks_scale_time }} seconds
+              - Application Health: {{ 'HEALTHY ✓' if health_check.status == 200 else 'DEGRADED ⚠' }}
+              - Database Health: {{ 'HEALTHY ✓' if db_health_check.status == 200 else 'DEGRADED ⚠' }}
+              - Cache Health: {{ 'HEALTHY ✓' if cache_health_check.status == 200 else 'DEGRADED ⚠' }}
+
+              Traffic Manager: {{ project_name }}.trafficmanager.net
+              Timestamp: {{ ansible_date_time.iso8601 }}
+              ======================================
+
+        - name: Send success notification via Slack
+          uri:
+            url: "{{ slack_webhook_url }}"
+            method: POST
+            body_format: json
+            body:
+              text: |
+                :white_check_mark: *DR Failover to Azure Completed*
+
+                *RTO:* {{ total_rto }} seconds ({{ (total_rto | int / 60) | round(2) }} minutes)
+                *Target:* 300 seconds (5 minutes)
+                *Status:* {{ 'Success' if total_rto | int < 300 else 'Exceeded Target' }}
+
+                *Health Checks:*
+                • Application: {{ ':white_check_mark:' if health_check.status == 200 else ':warning:' }}
+                • Database: {{ ':white_check_mark:' if db_health_check.status == 200 else ':warning:' }}
+                • Cache: {{ ':white_check_mark:' if cache_health_check.status == 200 else ':warning:' }}
+
+                *Traffic Manager:* {{ project_name }}.trafficmanager.net
+          ignore_errors: yes
+
+        - name: Record failover metrics to CloudWatch
+          command: >
+            aws cloudwatch put-metric-data
+            --namespace "{{ project_name }}/DR"
+            --metric-name FailoverRTO
+            --value {{ total_rto }}
+            --unit Seconds
+            --region {{ aws_region }}
+          changed_when: false
+
+      tags: [reporting, metrics]
+
+  post_tasks:
+    - name: Log failover event to audit system
+      lineinfile:
+        path: "/var/log/dr-platform/failover-audit.log"
+        line: "{{ ansible_date_time.iso8601 }} - Failover to Azure completed - RTO: {{ total_rto }}s"
+        create: yes
+      ignore_errors: yes
+
+  handlers:
+    - name: alert_team
+      debug:
+        msg: "ALERT: DR failover operation requires attention"
